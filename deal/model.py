@@ -28,6 +28,18 @@ class DealActiveLearningModel:
         self.gp = self.calculator.gp_model
         self._update_count = 0
 
+    @classmethod
+    def from_file(cls, filename: str) -> "DealActiveLearningModel":
+        """Load a GP written by write() (e.g. <prefix>_sgp.json)."""
+        model = cls.__new__(cls)
+        model.config = None
+        model.calculator, model.kernels = SGP_Calculator.from_file(filename)
+        model.gp = model.calculator.gp_model
+        model._update_count = len(model.gp.training_data) + len(
+            model.gp.local_environments
+        )
+        return model
+
     @property
     def training_size(self) -> int:
         return max(len(self.gp.training_data), self._update_count)
@@ -148,18 +160,42 @@ class DealActiveLearningModel:
         force_only: bool = True,
         train_hyperparameters: bool = False,
         local_uncertainty_only: bool = False,
+        update_matrices: bool = True,
     ) -> None:
+        """
+        Add the environments train_atoms of atoms to the GP.
+
+        update_matrices=False only adds them (no factorization, no
+        hyperparameter training): call update_matrices() once after a batch.
+        """
         if local_uncertainty_only:
-            self.gp.update_local_environments(atoms, train_atoms)
+            self.gp.update_local_environments(
+                atoms, train_atoms, update_matrices=update_matrices
+            )
             self._update_count += 1
             return
+
+        if dft_forces is None:
+            # The full SGP update needs force labels (it crashes without them).
+            raise ValueError(
+                "Frame has no force labels, but a full GP update was requested "
+                "(train_hyps or a non-local variance_type). "
+                "Use train_hyps: false for unlabeled data."
+            )
 
         sgp_stress = self._to_sgp_stress(dft_stress)
         if force_only:
             dft_energy = None
             sgp_stress = None
 
-        structure_to_add = deepcopy(atoms)
+        # predict_uncertainty attaches the SGP calculator to atoms: detach it
+        # before copying, otherwise deepcopy serializes and rebuilds the GP.
+        calc = atoms.calc
+        atoms.calc = None
+        try:
+            structure_to_add = deepcopy(atoms)
+        finally:
+            atoms.calc = calc
         sp_results = {}
         if dft_forces is not None:
             sp_results["forces"] = dft_forces
@@ -178,10 +214,23 @@ class DealActiveLearningModel:
             custom_range=list(train_atoms),
             energy=dft_energy,
             stress=sgp_stress,
+            update_qr=update_matrices,
         )
-        self.gp.set_L_alpha()
         self._update_count += 1
+        if update_matrices:
+            self.gp.set_L_alpha()
+            if train_hyperparameters:
+                self.gp.train(logger_name=None)
 
+    def update_matrices(
+        self, local_uncertainty_only: bool = False, train_hyperparameters: bool = False
+    ) -> None:
+        """Factorize the GP once after updates made with update_matrices=False."""
+        if local_uncertainty_only:
+            self.gp.sparse_gp.update_matrices_local()
+            return
+        self.gp.sparse_gp.update_matrices_QR()
+        self.gp.set_L_alpha()
         if train_hyperparameters:
             self.gp.train(logger_name=None)
 
