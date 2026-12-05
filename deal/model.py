@@ -160,9 +160,18 @@ class DealActiveLearningModel:
         force_only: bool = True,
         train_hyperparameters: bool = False,
         local_uncertainty_only: bool = False,
+        update_matrices: bool = True,
     ) -> None:
+        """
+        Add the environments train_atoms of atoms to the GP.
+
+        update_matrices=False only adds them (no factorization, no
+        hyperparameter training): call update_matrices() once after a batch.
+        """
         if local_uncertainty_only:
-            self.gp.update_local_environments(atoms, train_atoms)
+            self.gp.update_local_environments(
+                atoms, train_atoms, update_matrices=update_matrices
+            )
             self._update_count += 1
             return
 
@@ -205,10 +214,23 @@ class DealActiveLearningModel:
             custom_range=list(train_atoms),
             energy=dft_energy,
             stress=sgp_stress,
+            update_qr=update_matrices,
         )
-        self.gp.set_L_alpha()
         self._update_count += 1
+        if update_matrices:
+            self.gp.set_L_alpha()
+            if train_hyperparameters:
+                self.gp.train(logger_name=None)
 
+    def update_matrices(
+        self, local_uncertainty_only: bool = False, train_hyperparameters: bool = False
+    ) -> None:
+        """Factorize the GP once after updates made with update_matrices=False."""
+        if local_uncertainty_only:
+            self.gp.sparse_gp.update_matrices_local()
+            return
+        self.gp.sparse_gp.update_matrices_QR()
+        self.gp.set_L_alpha()
         if train_hyperparameters:
             self.gp.train(logger_name=None)
 

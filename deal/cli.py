@@ -87,6 +87,22 @@ def parse_args():
         dest="wall_time",
         help="Stop cleanly and write a restart checkpoint before this many seconds.",
     )
+    parser.add_argument(
+        "--seed-frames",
+        nargs="+",
+        dest="seed_frames",
+        help=(
+            "Frames selected earlier (e.g. deal_selected.xyz): their "
+            "target_atoms are added to the GP before the trajectory is processed."
+        ),
+    )
+    parser.add_argument(
+        "--seed-without-target-atoms",
+        action="store_true",
+        default=None,
+        dest="seed_without_target_atoms",
+        help="Add all the atomic environments of seed frames without target_atoms.",
+    )
 
     return parser.parse_args()
 
@@ -274,7 +290,7 @@ def _run_incremental_cli(
         selected_frames.update(
             frame.info["original_frame"]
             for frame in deal.selected_frames
-            if "original_frame" in frame.info
+            if "original_frame" in frame.info and not frame.info.get("deal_seed")
         )
         new_selected = len(selected_frames) - previous_selected
         print(
@@ -380,6 +396,10 @@ def main() -> None:
         )
     if args.wall_time is not None:
         cfg_dict["deal"]["wall_time"] = args.wall_time
+    if args.seed_frames is not None:
+        cfg_dict["deal"]["seed_frames"] = args.seed_frames
+    if args.seed_without_target_atoms is not None:
+        cfg_dict["deal"]["seed_without_target_atoms"] = True
 
     # A preprocessing mask should be consumed automatically unless the user
     # explicitly selected or disabled a DEAL mask. ``null`` means automatic.
@@ -400,6 +420,10 @@ def main() -> None:
     files = config["data"]["files"]
     files = [files] if isinstance(files, str) else files
     config["data"]["files"] = [os.path.abspath(f) for f in files]
+    seed_frames = config["deal"].get("seed_frames")
+    if seed_frames:
+        seed_frames = [seed_frames] if isinstance(seed_frames, str) else seed_frames
+        config["deal"]["seed_frames"] = [os.path.abspath(f) for f in seed_frames]
 
     # Build data/SGP configs
     data_cfg = DataConfig(**cfg_dict["data"])

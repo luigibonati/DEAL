@@ -430,7 +430,13 @@ class SGP_Wrapper:
         if update_qr:
             sgp.update_matrices_QR()
 
-    def update_local_environments(self, structure, custom_range):
+    def update_local_environments(self, structure, custom_range, update_matrices=True):
+        """
+        Add local environments for uncertainty only (no labels).
+
+        update_matrices=False only adds them: call
+        sparse_gp.update_matrices_local() once after adding a batch.
+        """
         if isinstance(structure, (Atoms, SGPAtoms)):
             coded_species = [self.species_map[spec] for spec in structure.numbers]
         elif isinstance(structure, Structure):
@@ -453,7 +459,8 @@ class SGP_Wrapper:
         self.sparse_gp.add_specific_environments_local(
             structure_descriptor, list(custom_range)
         )
-        self.sparse_gp.update_matrices_local()
+        if update_matrices:
+            self.sparse_gp.update_matrices_local()
 
         inv_species_map = {v: k for k, v in self.species_map.items()}
         self.local_environments.append(

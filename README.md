@@ -59,6 +59,7 @@ typically important for the active-learning decision.
   - [Multiple thresholds](#multiple-thresholds)
   - [Incremental selection (CLI)](#incremental-selection-cli)
   - [Restart and wall time](#restart-and-wall-time)
+  - [Seed a new selection with frames selected earlier](#seed-a-new-selection-with-frames-selected-earlier)
   - [Evaluate a trajectory with a saved GP](#evaluate-a-trajectory-with-a-saved-gp)
 - [Files](#files)
   - [Input files](#input-files)
@@ -182,6 +183,8 @@ deal:
   max_atoms_added: 0.2    # limit selected environments added per configuration: integer count, fraction in (0,1), or -1 for no limit
   mask: null              # auto: preprocessing mask if configured; otherwise all atoms
   initial_atoms: null     # atoms used to initialize the GP: list of indices or fraction in (0,1) per species (null: 1 atom per species)
+  seed_frames: null       # frames selected earlier (e.g. deal_selected.xyz): their target_atoms initialize the GP
+  seed_without_target_atoms: false  # true: seed frames without target_atoms add all their atoms
   min_steps_with_model: 0 # minimum number of frames between two selections
   output_prefix: deal     # prefix for output files
   force_only: true        # with train_hyps, train on forces only (ignore energies/stress)
@@ -465,6 +468,51 @@ is duplicated. When the selection is over, the restart file is marked as
 finished and `deal --restart` only reports it. `wall_time` alone (without
 `restart`) still writes a checkpoint when the limit is reached.
 
+### Seed a new selection with frames selected earlier
+
+`deal_selected.xyz` stores, for each frame, the atoms added to the GP in
+`atoms.info["target_atoms"]`. With `seed_frames`, a new selection starts from
+those environments instead of an empty GP, e.g. to extend a training set with
+a new trajectory without selecting again what it already covers:
+
+```yaml
+deal:
+  threshold: 0.3
+  seed_frames: old_run/deal_selected.xyz   # one file or a list of files
+```
+
+or `deal -f new_traj.xyz -t 0.3 --seed-frames old_run/deal_selected.xyz`.
+
+Before the first frame of the trajectory, the GP is built in one shot from the
+`target_atoms` of every seed frame (in place of the random bootstrap on the
+first frame), with the energy and forces of the seed frame when it has them:
+all environments are added first and the GP is factorized once (with
+`train_hyps`, its hyperparameters are trained once at the end). With the same
+`sgp` settings this rebuilds the GP of the run that selected them. The atoms
+are taken as they are: the mask is not applied to seed frames.
+
+Seed frames without `target_atoms` (e.g. an existing training set) stop DEAL
+with an error. To add all the atomic environments of those frames, rerun with
+`seed_without_target_atoms: true` (`--seed-without-target-atoms`). This can
+make a large GP; to add only the environments that matter, select them with
+DEAL first and seed with its `deal_selected.xyz`:
+
+```bash
+deal -f training_set.xyz -t 0.1 --mask false      # writes deal_selected.xyz
+mv deal_selected.xyz seeds.xyz
+deal -f new_traj.xyz -t 0.3 --seed-frames seeds.xyz
+```
+
+The seed frames are written first to the new `deal_selected.xyz`, with the
+`target_atoms` added to the GP and the `step`, `original_frame` and `threshold` of the run that
+selected them, and marked with `atoms.info["deal_seed"] = True`. That file thus
+lists every environment of the GP and can seed the next run in turn. Seed frames
+do not count as selected frames (neither in the progress line nor for
+`max_selected`), and `deal --restart` does not add them again.
+
+Unlike a restart, the GP is rebuilt with the current `sgp` settings, and no
+saved GP is needed.
+
 ### Evaluate a trajectory with a saved GP
 
 `deal-evaluate` reads a GP written by `save_gp`/`restart` and writes, for every
@@ -490,13 +538,6 @@ model = DealActiveLearningModel.from_file("deal_sgp.json")
 uncertainty = model.predict_uncertainty(model.to_model_atoms(atoms))
 ```
 
-#### Alternative: rebuild a GP from selected frames
-
-`deal_selected.xyz` stores, for each frame, the atoms added to the GP in
-`atoms.info["target_atoms"]`. Replaying those environments rebuilds the same
-uncertainty model without a saved GP, e.g. to seed a new selection on a different
-trajectory. The restart above is simpler and exact for an interrupted run.
-
 ## Files
 
 ### Input files
@@ -519,7 +560,9 @@ In every mode the following file is generated (with the default `output_prefix=d
 
 Contains the atomic configurations where the GP uncertainty exceeded the threshold.
 Includes atoms.info["original_frame"] indicating the original trajectory index
-and atoms.info["target_atoms"] with the atoms added to the GP.
+and atoms.info["target_atoms"] with the atoms added to the GP. With
+[`seed_frames`](#seed-a-new-selection-with-frames-selected-earlier), the seed
+frames come first, marked with atoms.info["deal_seed"] = True.
 
 If `save_gp: true` (or `restart: true`), DEAL also writes:
 

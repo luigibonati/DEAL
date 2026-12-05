@@ -7,6 +7,29 @@ python -m deal.chemiscope_cli --trajectory "deal_selected.xyz" --output "deal_cl
 
 test -s "deal_cli_chemiscope.json.gz"
 
+# Seed a new selection with the frames selected above: they are written first,
+# marked as seeds, with the same target_atoms.
+cp deal_selected.xyz deal_seeds.xyz
+deal --file "../data/traj.xyz" --threshold 0.5 --mask false --seed-frames deal_seeds.xyz
+python - <<'PY'
+import numpy as np
+from ase.io import read
+
+seeds = read("deal_seeds.xyz", index=":")
+out = read("deal_selected.xyz", index=":")
+assert all(f.info["deal_seed"] for f in out[: len(seeds)])
+assert not any(f.info.get("deal_seed") for f in out[len(seeds):])
+for a, b in zip(seeds, out):
+    assert np.atleast_1d(a.info["target_atoms"]).tolist() == np.atleast_1d(b.info["target_atoms"]).tolist()
+PY
+rm -f deal_seeds.xyz
+
+# Seed frames without target_atoms are an error unless all their atoms are added.
+if deal --file "../data/traj.xyz" --threshold 0.5 --mask false --seed-frames ../data/traj.xyz 2>/dev/null; then
+    echo "seed frames without target_atoms did not fail"; exit 1
+fi
+deal --file "../data/traj.xyz" --threshold 0.5 --mask false --seed-frames ../data/traj.xyz --seed-without-target-atoms
+
 # Incremental CLI mode (max-selected) must work without a deal_mask array.
 rm -f deal_selected.xyz
 deal --file "../data/traj.xyz" --max-selected 5

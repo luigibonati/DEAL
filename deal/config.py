@@ -121,6 +121,16 @@ class DEALConfig:
     #   - float in (0,1) : fraction of atoms (computed per species)
     #   - None (use 1 atom per species)
 
+    seed_frames: Optional[str | List[str]] = None
+    # extxyz file(s) of frames selected earlier (e.g. deal_selected.xyz).
+    # Before the trajectory is processed, the environments listed in each
+    # frame's info["target_atoms"] are added to the GP (no random bootstrap),
+    # and the frames are written first to <prefix>_selected.xyz with
+    # info["deal_seed"] = True.
+    seed_without_target_atoms: bool = False
+    # seed frames without info["target_atoms"] are an error, unless this is
+    # true: then all the atomic environments of those frames are added.
+
     # --- GP training options ---
     force_only: bool = True  # ignore energies/stress if True
     train_hyps: bool = False  # train hyperparams after each update
@@ -187,6 +197,24 @@ class DEALConfig:
             )
         if isinstance(self.mask, str) and self.mask == "":
             raise ValueError("'mask' cannot be an empty string.")
+
+        if isinstance(self.seed_frames, str):
+            self.seed_frames = [self.seed_frames]
+        if self.seed_frames is not None:
+            if not isinstance(self.seed_frames, list) or not all(
+                isinstance(f, str) and f for f in self.seed_frames
+            ):
+                raise TypeError(
+                    "'seed_frames' must be a file name or a list of file names, "
+                    f"got {self.seed_frames!r}."
+                )
+            if not self.seed_frames:
+                self.seed_frames = None
+        if not isinstance(self.seed_without_target_atoms, bool):
+            raise TypeError(
+                "'seed_without_target_atoms' must be true or false, "
+                f"got {self.seed_without_target_atoms!r}."
+            )
 
         if isinstance(self.save_full_trajectory, str):
             self.save_full_trajectory = self.save_full_trajectory.lower()
