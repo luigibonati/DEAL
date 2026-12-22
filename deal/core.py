@@ -3,17 +3,21 @@ from __future__ import annotations
 from typing import List, Optional, Sequence
 
 import numpy as np
+import os
 import sys
 from pprint import pformat
 from copy import deepcopy
 import time
 
 from ase import Atoms
-from ase.io import write
+from ase.io import read, write
 from ase.calculators.singlepoint import SinglePointCalculator
 
 from .config import DataConfig, DEALConfig, SGPConfig
 from .model import DealActiveLearningModel
+from .restart import restart_filename, truncate_xyz, write_restart
+
+_RUN_THRESHOLD = object()  # write_full_trajectory default: the run threshold
 from .runtime import format_runtime_info
 
 
@@ -62,6 +66,13 @@ class DEAL:
             "other": 0.0,
             "frames": 0,
         }
+        # wall_time is measured from here; the CLI moves it to its own start
+        self.wall_start = self.timers["start"]
+        # extra state (configuration, incremental iteration) stored in the
+        # restart file; filled by the CLI
+        self.restart_context = {}
+        self._max_step_time = 0.0
+        self._checkpoint_time = 0.0
 
     def configure_run(
         self,
@@ -117,6 +128,8 @@ class DEAL:
             self.gp = self.model.gp
             self.selected_frames = []
             self.dft_count = 0
+            self.seed_count = 0
+            self._seeded = False
             self.full_trajectory_count = 0
 
         self.last_dft_step = -(10**9)
@@ -126,11 +139,9 @@ class DEAL:
     # ------------------------------------------------------------------
 
     def _use_local_uncertainty_fast_path(self) -> bool:
-        return (
-            self.sgp_cfg.variance_type == "local"
-            and not self.deal_cfg.train_hyps
-            and not self.deal_cfg.save_gp
-        )
+        # The saved GP (save_gp/restart) is then uncertainty-only, also on
+        # labeled data: DEAL never uses its energy/force predictions.
+        return self.sgp_cfg.variance_type == "local" and not self.deal_cfg.train_hyps
 
     @staticmethod
     def _copy_atoms_with_results(atoms: Atoms) -> Atoms:
@@ -154,9 +165,107 @@ class DEAL:
         if not images:
             raise ValueError("Could not detect species: no input frames available.")
         species = set()
-        for atoms in images:
+        for atoms in list(images) + self._read_seed_frames():
             species.update(np.unique(atoms.numbers).tolist())
         return sorted(species)
+
+    # ------------------------------------------------------------------
+    # seed frames
+    # ------------------------------------------------------------------
+    def _read_seed_frames(self) -> List[Atoms]:
+        """Read the frames listed in deal_cfg.seed_frames (cached per file list)."""
+        files = getattr(self.deal_cfg, "seed_frames", None) or []
+        cache = getattr(self, "_seed_cache", None)
+        if cache is None or cache[0] != files:
+            frames = []
+            for filename in files:
+                frames += read(filename, index=":", format="extxyz")
+            self._seed_cache = (list(files), frames)
+        return self._seed_cache[1]
+
+    @staticmethod
+    def _seed_target_atoms(frame: Atoms, label: str) -> List[int]:
+        """Return the validated info["target_atoms"] of a seed frame."""
+        if "target_atoms" not in frame.info:
+            raise ValueError(f"Seed frame {label} has no info['target_atoms'].")
+        # atleast_1d: extxyz reads a single index back as a scalar
+        target_atoms = np.atleast_1d(np.asarray(frame.info["target_atoms"]))
+        if target_atoms.ndim != 1 or not np.issubdtype(target_atoms.dtype, np.integer):
+            raise ValueError(
+                f"Seed frame {label}: 'target_atoms' must be a list of atom indices."
+            )
+        target_atoms = [int(index) for index in target_atoms]
+        if not target_atoms:
+            raise ValueError(f"Seed frame {label}: 'target_atoms' is empty.")
+        if len(set(target_atoms)) != len(target_atoms):
+            raise ValueError(f"Seed frame {label}: 'target_atoms' has duplicates.")
+        if any(index < 0 or index >= len(frame) for index in target_atoms):
+            raise ValueError(
+                f"Seed frame {label}: 'target_atoms' has an index outside "
+                f"0..{len(frame) - 1}."
+            )
+        return target_atoms
+
+    def _seed_gp(self) -> None:
+        """
+        Build the GP in one shot from the target_atoms of the seed frames.
+
+        All environments are added first and the GP is factorized once (and
+        its hyperparameters trained once, with train_hyps). The seed frames
+        are written first to <prefix>_selected.xyz (marked with
+        info["deal_seed"] = True) with the atoms actually added, so that file
+        always lists every environment of the GP and can seed a later run.
+        """
+        self._seeded = True
+        frames = [self._copy_atoms_with_results(f) for f in self._read_seed_frames()]
+        if not frames:
+            return
+        files = ", ".join(self.deal_cfg.seed_frames)
+        missing = [f for f in frames if "target_atoms" not in f.info]
+        n_missing = len(missing)
+        if n_missing and not self.deal_cfg.seed_without_target_atoms:
+            raise ValueError(
+                f"{n_missing} of the {len(frames)} seed frames in {files} have no "
+                "info['target_atoms']. To add all the atomic environments of "
+                f"those frames to the GP ({sum(map(len, missing))} environments), "
+                "rerun with seed_without_target_atoms: true "
+                "(--seed-without-target-atoms)."
+            )
+        # validate everything before touching the GP
+        targets = [
+            self._seed_target_atoms(frame, str(i + 1))
+            if "target_atoms" in frame.info
+            else list(range(len(frame)))
+            for i, frame in enumerate(frames)
+        ]
+
+        local_only = self._use_local_uncertainty_fast_path()
+        t0 = time.perf_counter()
+        for frame, target_atoms in zip(frames, targets):
+            dft_forces, dft_energy, dft_stress = self._extract_dft(frame)
+            self.model.update(
+                atoms=self.model.to_model_atoms(frame),
+                train_atoms=target_atoms,
+                dft_forces=dft_forces,
+                dft_energy=dft_energy,
+                dft_stress=dft_stress,
+                force_only=self.deal_cfg.force_only,
+                local_uncertainty_only=local_only,
+                update_matrices=False,
+            )
+        self.model.update_matrices(
+            local_uncertainty_only=local_only,
+            train_hyperparameters=self.deal_cfg.train_hyps,
+        )
+        self.timers["update"] += time.perf_counter() - t0
+        for frame, target_atoms in zip(frames, targets):
+            self._store_selected_frame(None, frame, target_atoms, seed=True)
+        n_all = f" ({n_missing} with all their atoms)" if n_missing else ""
+        print(
+            f"[DEAL] Seeded the GP with {sum(map(len, targets))} environments from "
+            f"{len(frames)} frames{n_all} of {files} "
+            f"in {time.perf_counter() - t0:.2f} s."
+        )
 
     def _extract_dft(self, ase_atoms):
         """
@@ -183,7 +292,7 @@ class DEAL:
         return forces, energy, stress
 
     def _print_progress(self, step: int, elapsed: float, step_time: float):
-        msg = f"[DEAL] Examined: {step+1:>5} | Selected: {self.dft_count:>5} | Speed: {step_time:6.2f} s/step | Elapsed: {elapsed:8.2f} s"
+        msg = f"[DEAL] Examined: {step+1:>5} | Selected: {self.dft_count - self.seed_count:>5} | Speed: {step_time:6.2f} s/step | Elapsed: {elapsed:8.2f} s"
         sys.stdout.write("\r" + msg)
         sys.stdout.flush()
 
@@ -289,19 +398,29 @@ class DEAL:
         )
         self.full_trajectory_count += 1
 
-    def write_full_trajectory(self, images: Optional[Sequence[Atoms]] = None) -> None:
+    def write_full_trajectory(
+        self,
+        images: Optional[Sequence[Atoms]] = None,
+        filename: Optional[str] = None,
+        threshold=_RUN_THRESHOLD,
+        description: Optional[str] = None,
+    ) -> None:
         """
         Write all frames with atomic uncertainties predicted by the current GP.
 
         Called once the selection is finished, so every frame is scored by
-        the same (final) model.
+        the same (final) model; deal-evaluate uses it with a loaded model.
+        threshold (default: the run threshold; None to skip) is only used
+        for the printed summary.
         """
         images = list(self.data_cfg.images if images is None else images or [])
-        filename = f"{self.deal_cfg.output_prefix}_trajectory_uncertainty.xyz"
-        print(
-            f"\n[DEAL] Re-evaluating {len(images)} frames with the final GP "
-            f"({self.dft_count} selected frames)."
-        )
+        if filename is None:
+            filename = f"{self.deal_cfg.output_prefix}_trajectory_uncertainty.xyz"
+        if threshold is _RUN_THRESHOLD:
+            threshold = self.deal_cfg.threshold
+        if description is None:
+            description = f"the final GP ({self.dft_count - self.seed_count} selected frames)"
+        print(f"\n[DEAL] Re-evaluating {len(images)} frames with {description}.")
         t_start = time.perf_counter()
         max_uncertainties = []
         for step, atoms in enumerate(images):
@@ -339,23 +458,46 @@ class DEAL:
 
         max_uncertainties = np.asarray(max_uncertainties, dtype=float)
         valid = max_uncertainties[np.isfinite(max_uncertainties) & (max_uncertainties >= 0)]
-        print(f"[OUTPUT] Saved full trajectory with final-GP atomic uncertainty to: {filename}")
+        print(f"[OUTPUT] Saved full trajectory with atomic uncertainty to: {filename}")
         if len(valid):
-            n_above = int(np.count_nonzero(valid > self.deal_cfg.threshold))
             print(
                 f"         max_atomic_uncertainty per frame: min {valid.min():.4g} | "
                 f"mean {valid.mean():.4g} | max {valid.max():.4g}"
             )
-            print(
-                f"         frames above final threshold ({self.deal_cfg.threshold:.4g}): "
-                f"{n_above}/{len(valid)}"
-            )
+            if threshold is not None:
+                n_above = int(np.count_nonzero(valid > threshold))
+                print(
+                    f"         frames above threshold ({threshold:.4g}): "
+                    f"{n_above}/{len(valid)}"
+                )
 
     # ------------------------------------------------------------------
     # main loop
     # ------------------------------------------------------------------
-    def run(self) -> None:
+    def run(self, start_step: int = 0) -> bool:
+        """
+        Process the frames from start_step on.
+
+        Returns False if the run stopped because wall_time was reached (a
+        restart checkpoint is then written), True when all frames were done.
+        """
+        if self.deal_cfg.seed_frames and not self._seeded:
+            self._seed_gp()
+        previous_start = None
         for step, ase_frame in enumerate(self._frames()):
+            if step < start_step:  # already processed before the restart
+                continue
+            now = time.perf_counter()
+            if previous_start is not None:
+                self._max_step_time = max(self._max_step_time, now - previous_start)
+            previous_start = now
+            if self._wall_time_reached(now):
+                print(
+                    f"\n[DEAL] Wall time ({self.deal_cfg.wall_time:.0f} s) almost reached: "
+                    f"stopping before frame {step + 1}/{len(self.data_cfg.images)}."
+                )
+                self.write_checkpoint(next_step=step)
+                return False
             self.timers["frames"] += 1
             step_start = time.perf_counter()
             init_frame = False
@@ -677,7 +819,9 @@ class DEAL:
 
             print("\n[TIMING] Overall performance:")
             print(f"  frames examined : {frames:8d}")
-            print(f"  frames selected : {self.dft_count:8d}")
+            print(f"  frames selected : {self.dft_count - self.seed_count:8d}")
+            if self.seed_count:
+                print(f"  seed frames     : {self.seed_count:8d}")
             print(f"  total           : {total:8.2f}")
             print(f"  time per frame  : {seconds_per_frame:8.3f} s")
             print(f"  throughput      : {frames_per_second:8.3f} frames/s")
@@ -690,17 +834,125 @@ class DEAL:
 
         if self.deal_cfg.save_full_trajectory == "final":
             self.write_full_trajectory()
+        return True
 
-    def _store_selected_frame(self, step: int, ase_frame, target_atoms: Sequence[int]):
-        """Keep a copy of the selected ASE frame for writing to XYZ."""
-        sel = ase_frame.copy()
-        sel.info["step"] = step
-        if "original_frame" not in sel.info:
-            sel.info["original_frame"] = step
-        sel.info["threshold"] = self.deal_cfg.threshold
+    # ------------------------------------------------------------------
+    # restart
+    # ------------------------------------------------------------------
+    def _wall_time_reached(self, now: float) -> bool:
+        """True if one more frame plus a checkpoint might not fit in wall_time."""
+        if self.deal_cfg.wall_time is None:
+            return False
+        margin = 2.0 * self._max_step_time + 2.0 * self._checkpoint_time + 5.0
+        return now - self.wall_start + margin >= self.deal_cfg.wall_time
+
+    def _output_files(self) -> dict:
+        prefix = self.deal_cfg.output_prefix
+        return {
+            "sgp_file": os.path.abspath(f"{prefix}_sgp.json"),
+            "selected_file": os.path.abspath(f"{prefix}_selected.xyz"),
+            "trajectory_file": os.path.abspath(f"{prefix}_trajectory_uncertainty.xyz"),
+        }
+
+    def write_checkpoint(
+        self, next_step: int, completed: bool = False, finished: bool = False
+    ) -> str:
+        """
+        Write <prefix>_sgp.json and <prefix>.restart.
+
+        next_step is the first frame of the current run not yet processed;
+        completed marks a run (iteration) whose frames were all processed;
+        finished marks the whole selection as done.
+        """
+        t0 = time.perf_counter()
+        files = self._output_files()
+        self.model.write(files["sgp_file"])
+        filename = restart_filename(self.deal_cfg.output_prefix)
+        write_restart(
+            filename,
+            {
+                **self.restart_context,
+                "finished": finished,
+                "run": {
+                    "step": next_step,
+                    "completed": completed,
+                    "frame_order": [
+                        int(atoms.info["original_frame"])
+                        for atoms in self.data_cfg.images
+                    ],
+                    "threshold": self.deal_cfg.threshold,
+                    "dft_count": self.dft_count,
+                    "full_trajectory_count": self.full_trajectory_count,
+                    "last_dft_step": self.last_dft_step,
+                    **files,
+                },
+            },
+        )
+        self._checkpoint_time = time.perf_counter() - t0
+        print(f"[OUTPUT] Saved restart checkpoint to: {filename}")
+        return filename
+
+    def load_model(self, filename: str) -> None:
+        """Replace the GP with one saved by save_gp/restart (<prefix>_sgp.json)."""
+        model = DealActiveLearningModel.from_file(filename)
+        missing = set(self._get_species()) - set(model.gp.species_map)
+        if missing:
+            raise ValueError(
+                f"Input contains species {sorted(missing)} not covered by the "
+                f"GP in {filename} (species={sorted(model.gp.species_map)})."
+            )
+        self.model = model
+        self.sgp_calc = self.model.calculator
+        self.kernels = self.model.kernels
+        self.gp = self.model.gp
+
+    def restore(self, state: dict) -> None:
+        """Load the GP and counters of a restart file and trim the outputs to it."""
+        run = state["run"]
+        self.load_model(run["sgp_file"])
+        self.dft_count = run["dft_count"]
+        self.full_trajectory_count = run["full_trajectory_count"]
+        self.selected_frames = truncate_xyz(run["selected_file"], self.dft_count)
+        # the seed frames are in the saved GP and selected file already
+        self.seed_count = sum(bool(f.info.get("deal_seed")) for f in self.selected_frames)
+        self._seeded = True
+        if self.deal_cfg.save_full_trajectory is True:
+            truncate_xyz(run["trajectory_file"], self.full_trajectory_count)
+        if not run["completed"]:
+            self.last_dft_step = run["last_dft_step"]
+        print(
+            f"[DEAL] Restarted from {run['sgp_file']} "
+            f"({self.dft_count - self.seed_count} selected frames so far)."
+        )
+
+    def _store_selected_frame(
+        self, step: Optional[int], ase_frame, target_atoms: Sequence[int], seed: bool = False
+    ):
+        """Keep a copy of the selected ASE frame for writing to XYZ.
+
+        A seed frame keeps the step, original_frame and threshold of the run
+        that selected it, and is marked with info["deal_seed"] = True.
+
+        ``Atoms.copy()`` deliberately omits the attached calculator.  For
+        extxyz input, however, ASE keeps the reference energy and forces in
+        that calculator's results rather than in ``Atoms.info``/``arrays``.
+        Use the result-preserving copy helper so the selected trajectory
+        remains suitable as labelled training data.
+        """
+        sel = self._copy_atoms_with_results(ase_frame)
+        if seed:
+            sel.info["deal_seed"] = True
+        else:
+            sel.info.pop("deal_seed", None)
+            sel.info["step"] = step
+            if "original_frame" not in sel.info:
+                sel.info["original_frame"] = step
+            sel.info["threshold"] = self.deal_cfg.threshold
         sel.info["target_atoms"] = np.array(target_atoms, dtype=int)
         t_io0 = time.perf_counter()
         write(f"{self.deal_cfg.output_prefix}_selected.xyz", sel, append=(self.dft_count != 0))
         self.timers["io_write"] += time.perf_counter() - t_io0
         self.selected_frames.append(sel)
         self.dft_count += 1
+        if seed:
+            self.seed_count += 1
